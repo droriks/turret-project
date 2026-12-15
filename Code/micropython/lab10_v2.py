@@ -12,6 +12,8 @@
 import asyncio
 import json
 import time
+import math
+import gc
 
 from machine import Pin
 from umqtt.simple import MQTTClient
@@ -21,12 +23,58 @@ import wifi
 from shifter import Shifter
 from stepper_async_timer_shifter_lab8 import Stepper
 
-LASER_PIN = 4           # onboard LED, active LOW -- stands in for the laser
+LASER_PIN = 4           # laser
+LASER_ON = 1            # active HIGH: 1 = on.  Swap these two if your
+LASER_OFF = 0           # laser turns on with 0 instead.
 
 PUBLISH_MS = 2000       # time between publish events
 
+POSITIONS_URL = "https://mml.umd.edu/enme441/positions.json"
+FIRE_SECONDS = 1.0      # how long to fire at each target
+
 # half-steps per degree, from the Lab 8 class (4096 half-steps / rev)
 STEPS_PER_DEG = Stepper.STEPS_PER_REV / 360
+
+
+# --- Aiming helpers ----------------------------------------------------------
+
+def aim_at(theta_me, theta_target, r, h_me=0, h_target=0):
+    """Azimuth and altitude (degrees) from us to a target on the same circle.
+    Azimuth 0 = pointing at the center, positive = counterclockwise."""
+    d = (theta_target - theta_me) % (2 * math.pi)
+    az = math.degrees(d / 2 - math.pi / 2)
+    dist = 2 * r * math.sin(d / 2)
+    alt = math.degrees(math.atan2(h_target - h_me, dist))
+    return az, alt
+
+
+def fetch_positions():
+    """Download positions.json.  Call only from main(), never from a handler."""
+    try:
+        import requests
+    except ImportError:
+        import urequests as requests      # older MicroPython
+    resp = requests.get(POSITIONS_URL)
+    try:
+        return resp.json()
+    finally:
+        resp.close()
+
+
+def target_list(data):
+    """(name, theta, z) for every opponent turret and every globe."""
+    # height of the spot to hit on another turret; defaults to laser height
+    turret_h = getattr(config, 'TURRET_TARGET_HEIGHT', config.LASER_HEIGHT)
+    out = []
+    for name, t in data['turrets'].items():
+        if name != config.TEAM_NAME:
+            out.append((name, t['theta'], turret_h))
+    globes = data['globes']
+    items = globes.items() if isinstance(globes, dict) else enumerate(globes)
+    for name, g in items:
+        out.append(('globe ' + str(name), g['theta'], g['z']))
+    return out
+
 
 class Turret:
     """Two axes and a laser"""
@@ -35,13 +83,16 @@ class Turret:
         self.az = az
         self.alt = alt
         self.laser = Pin(laser_pin, Pin.OUT)
-        self.laser.value(0)             # active LOW: start off
+        self.laser.value(LASER_OFF)     # start off
 
         self.firing = False
         self.message = ''
         self._task = None               # the move in flight
         self._shot = None               # the timed FIRE in flight
         self.notify = None              # set by Comms; call to push telemetry
+
+        self.positions = None           # positions.json, once downloaded
+        self._round = None              # the auto-aim sequence in flight
 
     # --- helpers -------------------------------------------------------------
 
@@ -82,11 +133,11 @@ class Turret:
     # --- laser ---------------------------------------------------------------
 
     def laser_on(self):
-        self.laser.value(0)             # active LOW
+        self.laser.value(LASER_ON)
         self.firing = True
 
     def laser_off(self):
-        self.laser.value(1)
+        self.laser.value(LASER_OFF)
         self.firing = False
 
     async def _fire(self, seconds):
@@ -135,11 +186,39 @@ class Turret:
     def stop(self):
         """Abort everything.  Laser off first."""
         self.laser_off()
+        if self._busy(self._round):
+            self._round.cancel()
+        self._round = None
         if self._busy(self._shot):
             self._shot.cancel()
         self._shot = None
         self._cancel_move()
         self.release()
+
+    # --- auto-aim ------------------------------------------------------------
+
+    def start_round(self):
+        """Aim at and fire on every target in turn, as a background task."""
+        if self.positions is None:
+            self.message = 'No positions loaded'
+            return
+        if self._busy(self._round):
+            self._round.cancel()
+        self._round = asyncio.create_task(self._run_round())
+
+    async def _run_round(self):
+        me = self.positions['turrets'][config.TEAM_NAME]
+        for name, theta, z in target_list(self.positions):
+            az, alt = aim_at(me['theta'], theta, me['r'],
+                             config.LASER_HEIGHT, z)
+            self.message = 'Aiming at ' + name
+            self.goto(az, alt)
+            await asyncio.sleep_ms(50)
+            while self._busy(self._task):       # wait for the move to finish
+                await asyncio.sleep_ms(20)
+            self.fire(FIRE_SECONDS)
+            await asyncio.sleep(FIRE_SECONDS + 0.2)
+        self.message = 'Round complete'
 
     # --- state ---------------------------------------------------------------
 
@@ -185,7 +264,8 @@ class Comms:
             "STEP": lambda d: self.turret.step(d['axis'], d['steps']), # relative move, half-steps
             "ZERO": lambda d: self.turret.zero(d.get('axis')), # optional-argument cmd
             "STOP": lambda d: self.turret.stop(), # hardware cmd
-            "STATUS": lambda d: self.request_telemetry() # set flag; _tx_loop publishes (no network I/O in handler)
+            "STATUS": lambda d: self.request_telemetry(), # set flag; _tx_loop publishes (no network I/O in handler)
+            "START": lambda d: self.turret.start_round() # run the auto-aim sequence again
         }
 
     # --- connection ----------------------------------------------------------
@@ -311,8 +391,17 @@ async def main():
     alt.zero()
 
     turret = Turret(az, alt)
+
+    try:
+        turret.positions = fetch_positions()
+        print("Loaded", len(turret.positions['turrets']), "turrets")
+    except Exception as e:
+        print("Could not load positions:", e)
+    gc.collect()                # free memory before the MQTT TLS connection
+
     comms = Comms(turret)
     comms.start()
+    turret.start_round()        # aim automatically on boot
 
     while True:
         await asyncio.sleep(1)
