@@ -80,14 +80,13 @@ class Turret:
                 self.notify()
 
     # --- laser ---------------------------------------------------------------
-
     def laser_on(self):
-        self.laser.value(0)             # active LOW
-        self.firing = True
+      self.laser.value(1)             # HIGH = on
+      self.firing = True
 
     def laser_off(self):
-        self.laser.value(1)
-        self.firing = False
+      self.laser.value(0)             # LOW = off
+      self.firing = False
 
     async def _fire(self, seconds):
         try:

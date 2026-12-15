@@ -18,10 +18,11 @@ from umqtt.simple import MQTTClient
 
 import config
 import wifi
+from range441 import Ranges
 from shifter import Shifter
 from stepper_async_timer_shifter_lab8 import Stepper
 
-LASER_PIN = 4           # onboard LED, active LOW -- stands in for the laser
+LASER_PIN = 4           # laser gate (2N7000), HIGH = on
 
 PUBLISH_MS = 2000       # time between publish events
 
@@ -35,13 +36,14 @@ class Turret:
         self.az = az
         self.alt = alt
         self.laser = Pin(laser_pin, Pin.OUT)
-        self.laser.value(0)             # active LOW: start off
+        self.laser.value(0)             # LOW = off: start off
 
         self.firing = False
         self.message = ''
         self._task = None               # the move in flight
         self._shot = None               # the timed FIRE in flight
         self.notify = None              # set by Comms; call to push telemetry
+        self.ranges = None              # lidar readings, set in main()
 
     # --- helpers -------------------------------------------------------------
 
@@ -82,11 +84,11 @@ class Turret:
     # --- laser ---------------------------------------------------------------
 
     def laser_on(self):
-        self.laser.value(0)             # active LOW
+        self.laser.value(1)             # HIGH = on
         self.firing = True
 
     def laser_off(self):
-        self.laser.value(1)
+        self.laser.value(0)             # LOW = off
         self.firing = False
 
     async def _fire(self, seconds):
@@ -162,6 +164,8 @@ class Turret:
             'message' : message
 
         }
+        if self.ranges:
+            telem.update(self.ranges.fields())   # distance_mm, lidar, ...
         return telem
 
 class Comms:
@@ -311,6 +315,8 @@ async def main():
     alt.zero()
 
     turret = Turret(az, alt)
+    turret.ranges = Ranges()
+    lidar_task = asyncio.create_task(turret.ranges.run())
     comms = Comms(turret)
     comms.start()
 
