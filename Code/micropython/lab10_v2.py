@@ -20,17 +20,27 @@ from umqtt.simple import MQTTClient
 
 import config
 import wifi
-from shifter import Shifter
+import board441
 from stepper_async_timer_shifter_lab8 import Stepper
 
-LASER_PIN = 4           # laser
-LASER_ON = 1            # active HIGH: 1 = on.  Swap these two if your
-LASER_OFF = 0           # laser turns on with 0 instead.
+LASER_PIN = board441.DIODE_GATE   # GPIO4 -> Q1 gate
+LASER_ON = 1            # Q1 is an N-channel MOSFET: gate HIGH = laser on
+LASER_OFF = 0
 
 PUBLISH_MS = 2000       # time between publish events
 
 POSITIONS_URL = "https://mml.umd.edu/enme441/positions.json"
 FIRE_SECONDS = 1.0      # how long to fire at each target
+
+# Half-steps per second for both motors.  833 is the Lab 8 default.  A
+# 28BYJ-48 at 5 V gets unreliable around this speed under load: if a motor
+# still comes up short after the wiring fix, try 600 or 500.
+MOTOR_STEP_FREQ = 833
+
+# Flip to -1 if an axis turns the wrong way.  Check with small JOGs:
+# +az should turn counterclockwise seen from above, +alt should tilt up.
+AZ_SIGN = 1
+ALT_SIGN = 1
 
 # half-steps per degree, from the Lab 8 class (4096 half-steps / rev)
 STEPS_PER_DEG = Stepper.STEPS_PER_REV / 360
@@ -212,7 +222,7 @@ class Turret:
             az, alt = aim_at(me['theta'], theta, me['r'],
                              config.LASER_HEIGHT, z)
             self.message = 'Aiming at ' + name
-            self.goto(az, alt)
+            self.goto(AZ_SIGN * az, ALT_SIGN * alt)
             await asyncio.sleep_ms(50)
             while self._busy(self._task):       # wait for the move to finish
                 await asyncio.sleep_ms(20)
@@ -384,7 +394,8 @@ async def main():
     wifi.connect()
 
     Stepper.reset()
-    s = Shifter(data=0, latch=1, clock=3)
+    Stepper.STEP_FREQ = MOTOR_STEP_FREQ     # read when the first motor starts the timer
+    s = board441.make_shifter()             # includes the PCB wiring fix
     az = Stepper(s)             # bits 0-3
     alt = Stepper(s)            # bits 4-7
     az.zero()
@@ -400,7 +411,10 @@ async def main():
     gc.collect()                # free memory before the MQTT TLS connection
 
     comms = Comms(turret)
-    comms.start()
+    try:
+        comms.start()
+    except Exception as e:      # still run the round without MQTT
+        print("MQTT failed, running without it:", e)
     turret.start_round()        # aim automatically on boot
 
     while True:
