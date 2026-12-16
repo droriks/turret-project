@@ -58,12 +58,18 @@ STEPS_PER_DEG = Stepper.STEPS_PER_REV / 360
 
 # --- Aiming helpers ----------------------------------------------------------
 
+def alt_motor(alt):
+    """Motor angle for a true arm angle (0 = level, 90 = vertical), degrees.
+    The motor reads 0 with the arm resting on the floor stop."""
+    return ALT_SIGN * (alt - 90 + config.HOME_TO_VERTICAL + config.ALT_TRIM)
+
+
 def aim_at(me, target, z):
     """(az, alt) motor angles in degrees that put the beam on a target.
 
     me, target: {'r': cm, 'theta': rad} as in positions.json.  z: target
-    height, cm.  Motor angle (0, 0) is the power-on pose: arm level, laser
-    pointing at the ceiling.  See config.py for the mount."""
+    height, cm.  Motor angle (0, 0) is the power-on pose: arm resting on
+    the floor stop.  See config.py for the mount."""
     # target position relative to us, on the floor plane
     dx = (target['r'] * math.cos(target['theta'])
           - me['r'] * math.cos(me['theta']))
@@ -84,8 +90,7 @@ def aim_at(me, target, z):
         up = z - (config.PIVOT_HEIGHT + config.ARM_LENGTH * math.sin(alt))
         az = math.atan2(left, math.sqrt(x * x + up * up))
         alt = math.atan2(x, up)
-    alt = math.degrees(alt) + config.ALT_TRIM
-    return AZ_SIGN * math.degrees(az), ALT_SIGN * alt
+    return AZ_SIGN * math.degrees(az), alt_motor(math.degrees(alt))
 
 
 def fetch_positions():
@@ -310,7 +315,7 @@ class Turret:
 
     async def _point(self, bearing, elev):
         az, alt = lidar_scan.motor_angles(bearing, elev)
-        await self._move_and_wait(AZ_SIGN * az, ALT_SIGN * (alt + config.ALT_TRIM + SCAN_TILT_DOWN))
+        await self._move_and_wait(AZ_SIGN * az, alt_motor(alt + SCAN_TILT_DOWN))
         mm = getattr(self.lidar, 'mm', None)        # from the previous stop
         self.message = 'Scanning: ' + ('no reading' if mm is None
                                        else '{} mm'.format(mm))
@@ -323,8 +328,7 @@ class Turret:
             az, alt = lidar_scan.motor_angles(b, elev)
             await self._move_and_wait(
                 AZ_SIGN * (az + lidar_scan.FIRE_AZ_TRIM),
-                ALT_SIGN * (alt + config.ALT_TRIM + lidar_scan.FIRE_ALT_TRIM
-                            + SCAN_TILT_DOWN))
+                alt_motor(alt + lidar_scan.FIRE_ALT_TRIM + SCAN_TILT_DOWN))
         self.fire(lidar_scan.FIRE_SECONDS)
         await asyncio.sleep(lidar_scan.FIRE_SECONDS + 0.2)
         self.message = 'Scanning'

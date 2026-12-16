@@ -10,7 +10,7 @@ from secrets import *
 
 # WiFi ssid / password pairs -- you can add more networks as 
 # separate (ssid,pass) entries in the list
-WIFI_NETWORKS = [('danny-hotspot', DANNY_PASSWORD), ('umd-iot', UMD_IOT_PASSWORD), ('Terra', TERRA_PASSWORD), ('The Phone', DROR_HOTSPOT)]
+WIFI_NETWORKS = [('Chassidim', 'Lehutman'), ('danny-hotspot', DANNY_PASSWORD), ('umd-iot', UMD_IOT_PASSWORD), ('Terra', TERRA_PASSWORD), ('The Phone', DROR_HOTSPOT)]
 
 # ===========================
 # New Content
@@ -49,15 +49,22 @@ TEAM_NAME = 'zip-pommi'
 # motor rides on the end of the arm with its shaft along the arm, and the beam
 # leaves it at right angles to the shaft.  At (az 0, alt 0) the laser points
 # at the ceiling; at (az 0, alt 90) it points level at the ring center.
+# These are true arm angles; HOME_TO_VERTICAL converts them to motor angles.
 PIVOT_HEIGHT = 2.5      # laser height with the arm level
 ARM_LENGTH = 4.0        # alt pivot to laser; 6.5 cm high with the arm up
 
 # Height to hit on opponent turrets.  6.5 = same as our laser with the arm up.
 TURRET_TARGET_HEIGHT = 6.5
 
+# Homing: the arm must rest on the floor stop at power-on.  That is motor angle
+# 0, and lifting this many degrees from it makes the arm vertical (measured
+# with home_test.py).
+HOME_TO_VERTICAL = 86
+
 # Extra arm lift, degrees, added to every aim.  Raise it if shots land high,
 # lower it if they land low.  1 deg moves the dot about 5 cm at 300 cm.
-ALT_TRIM = 6
+# Was 6 when the arm started against the back; homing covers that now.
+ALT_TRIM = 0
 
 # Error in how the base was set down: the direction the beam faces with the
 # arm up and az 0, in degrees from the ring center, + = counterclockwise.
