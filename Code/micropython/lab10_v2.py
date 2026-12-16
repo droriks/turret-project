@@ -288,14 +288,31 @@ class Turret:
             self.message = '{} not in positions.json'.format(config.TEAM_NAME)
             return
         me = self.positions['turrets'][config.TEAM_NAME]
+
+        # slip correction, built up as the round goes
+        every = getattr(config, 'SLIP_EVERY', 0)
+        az_off = 0.0
+        alt_off = 0.0
+        turrets_hit = 0
+
         for name, target, z in target_list(self.positions):
             az, alt = aim_at(me, target, z)
+            az += az_off
+            alt += alt_off
             self.message = 'Aiming at ' + name
-            print('{}: az {:.1f}, alt {:.1f}'.format(name, az, alt))
+            print('{}: az {:.1f}, alt {:.1f} (slip {:+.1f}, {:+.1f})'.format(
+                name, az, alt, az_off, alt_off))
             await self._move_and_wait(az, alt)
             self.fire(FIRE_SECONDS)
             await asyncio.sleep(FIRE_SECONDS + 0.2)
-        await self._move_and_wait(0, 0)     # back to the power-on pose
+
+            if not name.startswith('globe '):
+                turrets_hit += 1
+                if every and turrets_hit % every == 0:
+                    az_off += config.SLIP_AZ
+                    alt_off += config.SLIP_ALT
+
+        await self._move_and_wait(az_off, alt_off)   # home, with the same correction
         self.message = 'Round complete'
 
     async def _move_and_wait(self, az, alt):

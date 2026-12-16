@@ -10,7 +10,7 @@ from secrets import *
 
 # WiFi ssid / password pairs -- you can add more networks as 
 # separate (ssid,pass) entries in the list
-WIFI_NETWORKS = [('Chassidim', 'Lehutman'), ('danny-hotspot', DANNY_PASSWORD), ('umd-iot', UMD_IOT_PASSWORD), ('Terra', TERRA_PASSWORD), ('The Phone', DROR_HOTSPOT)]
+WIFI_NETWORKS = [('The Phone', DROR_HOTSPOT), ('umd-iot', UMD_IOT_PASSWORD), ('danny-hotspot', DANNY_PASSWORD), ('Terra', TERRA_PASSWORD)]
 
 # ===========================
 # New Content
@@ -59,7 +59,7 @@ TURRET_TARGET_HEIGHT = 6.5
 # Homing: the arm must rest on the floor stop at power-on.  That is motor angle
 # 0, and lifting this many degrees from it makes the arm vertical (measured
 # with home_test.py).
-HOME_TO_VERTICAL = 86
+HOME_TO_VERTICAL = 91 
 
 # Extra arm lift, degrees, added to every aim.  Raise it if shots land high,
 # lower it if they land low.  1 deg moves the dot about 5 cm at 300 cm.
@@ -68,4 +68,13 @@ ALT_TRIM = 0
 
 # Error in how the base was set down: the direction the beam faces with the
 # arm up and az 0, in degrees from the ring center, + = counterclockwise.
-TURRET_HEADING = 0
+TURRET_HEADING = -4
+
+# Slip correction during a JSON round (START).  After every SLIP_EVERY
+# turrets, this much is added to every later aim, so it keeps building.
+# Motor degrees.  az: + = beam turns left (CCW seen from above).
+# alt: - = arm lifts (ALT_SIGN is -1), + = arm drops.
+SLIP_EVERY = 4
+SLIP_AZ = 1.0
+SLIP_ALT = -0.7
+
