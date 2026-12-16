@@ -47,6 +47,11 @@ MOTOR_STEP_FREQ = 833
 AZ_SIGN = 1
 ALT_SIGN = -1
 
+# Lidar round (SCAN) only: tip the arm this many degrees further forward so
+# the lidar, and the laser when it fires, point further down.  Set here only
+# (any SCAN_TILT_DOWN in lidar_scan.py is ignored).
+SCAN_TILT_DOWN = 16
+
 # half-steps per degree, from the Lab 8 class (4096 half-steps / rev)
 STEPS_PER_DEG = Stepper.STEPS_PER_REV / 360
 
@@ -305,7 +310,7 @@ class Turret:
 
     async def _point(self, bearing, elev):
         az, alt = lidar_scan.motor_angles(bearing, elev)
-        await self._move_and_wait(AZ_SIGN * az, ALT_SIGN * (alt + config.ALT_TRIM))
+        await self._move_and_wait(AZ_SIGN * az, ALT_SIGN * (alt + config.ALT_TRIM + SCAN_TILT_DOWN))
         mm = getattr(self.lidar, 'mm', None)        # from the previous stop
         self.message = 'Scanning: ' + ('no reading' if mm is None
                                        else '{} mm'.format(mm))
@@ -318,7 +323,8 @@ class Turret:
             az, alt = lidar_scan.motor_angles(b, elev)
             await self._move_and_wait(
                 AZ_SIGN * (az + lidar_scan.FIRE_AZ_TRIM),
-                ALT_SIGN * (alt + config.ALT_TRIM + lidar_scan.FIRE_ALT_TRIM))
+                ALT_SIGN * (alt + config.ALT_TRIM + lidar_scan.FIRE_ALT_TRIM
+                            + SCAN_TILT_DOWN))
         self.fire(lidar_scan.FIRE_SECONDS)
         await asyncio.sleep(lidar_scan.FIRE_SECONDS + 0.2)
         self.message = 'Scanning'
