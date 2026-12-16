@@ -21,6 +21,7 @@ from umqtt.simple import MQTTClient
 import config
 import wifi
 import board441
+import lidar_scan
 from stepper_async_timer_shifter_lab8 import Stepper
 
 LASER_PIN = board441.DIODE_GATE   # GPIO4 -> Q1 gate
@@ -30,7 +31,8 @@ LASER_OFF = 0
 PUBLISH_MS = 2000       # time between publish events
 
 POSITIONS_URL = "https://mml.umd.edu/enme441/positions.json"
-FIRE_SECONDS = 1.0      # how long to fire at each target
+FIRE_SECONDS = 5        # how long to fire at each target
+FIRE_HZ = 10            # laser pulses per second while firing (50% duty)
 
 # Half-steps per second for both motors.  833 is the Lab 8 default.  A
 # 28BYJ-48 at 5 V gets unreliable around this speed under load: if a motor
@@ -38,9 +40,11 @@ FIRE_SECONDS = 1.0      # how long to fire at each target
 MOTOR_STEP_FREQ = 833
 
 # Flip to -1 if an axis turns the wrong way.  Check with small JOGs:
-# +az should turn counterclockwise seen from above, +alt should tilt up.
+# from the power-on pose,
+# Tested on our turret: JOG +az tips the beam left (AZ_SIGN = 1), JOG +alt
+# drives the arm down into the floor, so raising it is negative (ALT_SIGN = -1).
 AZ_SIGN = 1
-ALT_SIGN = 1
+ALT_SIGN = -1
 
 # half-steps per degree, from the Lab 8 class (4096 half-steps / rev)
 STEPS_PER_DEG = Stepper.STEPS_PER_REV / 360
@@ -48,14 +52,34 @@ STEPS_PER_DEG = Stepper.STEPS_PER_REV / 360
 
 # --- Aiming helpers ----------------------------------------------------------
 
-def aim_at(theta_me, theta_target, r, h_me=0, h_target=0):
-    """Azimuth and altitude (degrees) from us to a target on the same circle.
-    Azimuth 0 = pointing at the center, positive = counterclockwise."""
-    d = (theta_target - theta_me) % (2 * math.pi)
-    az = math.degrees(d / 2 - math.pi / 2)
-    dist = 2 * r * math.sin(d / 2)
-    alt = math.degrees(math.atan2(h_target - h_me, dist))
-    return az, alt
+def aim_at(me, target, z):
+    """(az, alt) motor angles in degrees that put the beam on a target.
+
+    me, target: {'r': cm, 'theta': rad} as in positions.json.  z: target
+    height, cm.  Motor angle (0, 0) is the power-on pose: arm level, laser
+    pointing at the ceiling.  See config.py for the mount."""
+    # target position relative to us, on the floor plane
+    dx = (target['r'] * math.cos(target['theta'])
+          - me['r'] * math.cos(me['theta']))
+    dy = (target['r'] * math.sin(target['theta'])
+          - me['r'] * math.sin(me['theta']))
+
+    # same, as distance ahead of us (toward the ring center) and to our left
+    facing = me['theta'] + math.pi + math.radians(config.TURRET_HEADING)
+    ahead = dx * math.cos(facing) + dy * math.sin(facing)
+    left = dy * math.cos(facing) - dx * math.sin(facing)
+
+    # The laser moves as the arm tilts, so solve, move the laser, solve again.
+    # The beam direction is (ahead, left, up) =
+    #     (cos(az) sin(alt), sin(az), cos(az) cos(alt))
+    alt = math.pi / 2
+    for _ in range(8):
+        x = ahead + config.ARM_LENGTH * math.cos(alt)   # arm leans backward
+        up = z - (config.PIVOT_HEIGHT + config.ARM_LENGTH * math.sin(alt))
+        az = math.atan2(left, math.sqrt(x * x + up * up))
+        alt = math.atan2(x, up)
+    alt = math.degrees(alt) + config.ALT_TRIM
+    return AZ_SIGN * math.degrees(az), ALT_SIGN * alt
 
 
 def fetch_positions():
@@ -72,17 +96,16 @@ def fetch_positions():
 
 
 def target_list(data):
-    """(name, theta, z) for every opponent turret and every globe."""
-    # height of the spot to hit on another turret; defaults to laser height
-    turret_h = getattr(config, 'TURRET_TARGET_HEIGHT', config.LASER_HEIGHT)
+    """(name, position, z) for every opponent turret and every globe."""
+    turret_h = config.TURRET_TARGET_HEIGHT
     out = []
     for name, t in data['turrets'].items():
         if name != config.TEAM_NAME:
-            out.append((name, t['theta'], turret_h))
+            out.append((name, t, turret_h))
     globes = data['globes']
     items = globes.items() if isinstance(globes, dict) else enumerate(globes)
     for name, g in items:
-        out.append(('globe ' + str(name), g['theta'], g['z']))
+        out.append(('globe ' + str(name), g, g['z']))
     return out
 
 
@@ -102,7 +125,8 @@ class Turret:
         self.notify = None              # set by Comms; call to push telemetry
 
         self.positions = None           # positions.json, once downloaded
-        self._round = None              # the auto-aim sequence in flight
+        self._round = None              # the auto-aim or scan sequence in flight
+        self.lidar = None               # opened on the first SCAN
 
     # --- helpers -------------------------------------------------------------
 
@@ -150,17 +174,29 @@ class Turret:
         self.laser.value(LASER_OFF)
         self.firing = False
 
+    def cease_fire(self):
+        """End any pulsed shot and turn the laser off."""
+        if self._busy(self._shot):
+            self._shot.cancel()
+        self._shot = None
+        self.laser_off()
+
     async def _fire(self, seconds):
         try:
-            self.laser_on()
-            await asyncio.sleep(seconds)
+            half_ms = 500 // FIRE_HZ
+            for _ in range(int(round(seconds * FIRE_HZ))):
+                self.laser.value(LASER_ON)
+                self.firing = True      # stays True for the whole burst
+                await asyncio.sleep_ms(half_ms)
+                self.laser.value(LASER_OFF)
+                await asyncio.sleep_ms(half_ms)
         finally:
             self.laser_off()            # an aborted shot still goes dark
 
     def fire(self, seconds=None):
-        """Laser on for exactly `seconds`, then off."""
+        """Pulse the laser at FIRE_HZ for `seconds`, then leave it off."""
         if seconds is None:
-            seconds = 1
+            seconds = FIRE_SECONDS
         if self._busy(self._shot):
             self._shot.cancel()
         self._shot = asyncio.create_task(self._fire(float(seconds)))
@@ -218,17 +254,62 @@ class Turret:
 
     async def _run_round(self):
         me = self.positions['turrets'][config.TEAM_NAME]
-        for name, theta, z in target_list(self.positions):
-            az, alt = aim_at(me['theta'], theta, me['r'],
-                             config.LASER_HEIGHT, z)
+        for name, target, z in target_list(self.positions):
+            az, alt = aim_at(me, target, z)
             self.message = 'Aiming at ' + name
-            self.goto(AZ_SIGN * az, ALT_SIGN * alt)
-            await asyncio.sleep_ms(50)
-            while self._busy(self._task):       # wait for the move to finish
-                await asyncio.sleep_ms(20)
+            print('{}: az {:.1f}, alt {:.1f}'.format(name, az, alt))
+            await self._move_and_wait(az, alt)
             self.fire(FIRE_SECONDS)
             await asyncio.sleep(FIRE_SECONDS + 0.2)
+        await self._move_and_wait(0, 0)     # back to the power-on pose
         self.message = 'Round complete'
+
+    async def _move_and_wait(self, az, alt):
+        self.goto(az, alt)
+        await asyncio.sleep_ms(50)
+        while self._busy(self._task):       # wait for the move to finish
+            await asyncio.sleep_ms(20)
+
+    # --- lidar ---------------------------------------------------------------
+
+    def start_scan(self):
+        """Find targets with the lidar, then fire at each, as a background task."""
+        if self._busy(self._round):
+            self._round.cancel()
+        self.cease_fire()
+        self._round = asyncio.create_task(self._run_scan())
+
+    async def _point(self, bearing, elev):
+        az, alt = lidar_scan.motor_angles(bearing, elev)
+        await self._move_and_wait(AZ_SIGN * az, ALT_SIGN * (alt + config.ALT_TRIM))
+
+    async def _shoot(self, bearing, elev, back):
+        """Fire at a target the scan just found."""
+        self.message = 'Firing'
+        # come at it the same way the sweep did, so gear slack matches
+        for b in (back, bearing):
+            az, alt = lidar_scan.motor_angles(b, elev)
+            await self._move_and_wait(
+                AZ_SIGN * (az + lidar_scan.FIRE_AZ_TRIM),
+                ALT_SIGN * (alt + config.ALT_TRIM + lidar_scan.FIRE_ALT_TRIM))
+        self.fire(lidar_scan.FIRE_SECONDS)
+        await asyncio.sleep(lidar_scan.FIRE_SECONDS + 0.2)
+        self.message = 'Scanning'
+
+    async def _run_scan(self):
+        try:
+            if self.lidar is None:
+                self.lidar = lidar_scan.open_lidar()
+            radius = lidar_scan.RING_RADIUS
+            if self.positions:
+                radius = self.positions['turrets'][config.TEAM_NAME]['r']
+            self.message = 'Scanning'
+            shots = await lidar_scan.scan(self.lidar, self._point, self._shoot, radius)
+            await self._move_and_wait(0, 0)
+            self.message = 'Scan complete, {} targets'.format(shots)
+        except Exception as e:
+            self.message = 'Scan failed: {}'.format(e)
+            print(self.message)
 
     # --- state ---------------------------------------------------------------
 
@@ -267,15 +348,16 @@ class Comms:
         self.dispatch = {
             # 'CMD': lambda d: ...,
             "LASER_ON": lambda d: self.turret.laser_on(), # hardware cmd
-            "LASER_OFF": lambda d: self.turret.laser_off(), # hardware cmd
-            "FIRE": lambda d: self.turret.fire(d.get('seconds', 1)), # fire() creates its own task; defaults to 1 s
+            "LASER_OFF": lambda d: self.turret.cease_fire(), # hardware cmd
+            "FIRE": lambda d: self.turret.fire(d.get('seconds')), # pulsed; defaults to FIRE_SECONDS
             "GOTO": lambda d: self.turret.goto(d.get('az'), d.get('alt')), # goto() creates its own task
             "JOG": lambda d: self.turret.jog(d['axis'], d['deg']), # relative move, degrees
             "STEP": lambda d: self.turret.step(d['axis'], d['steps']), # relative move, half-steps
             "ZERO": lambda d: self.turret.zero(d.get('axis')), # optional-argument cmd
             "STOP": lambda d: self.turret.stop(), # hardware cmd
             "STATUS": lambda d: self.request_telemetry(), # set flag; _tx_loop publishes (no network I/O in handler)
-            "START": lambda d: self.turret.start_round() # run the auto-aim sequence again
+            "START": lambda d: self.turret.start_round(), # run the auto-aim sequence again
+            "SCAN": lambda d: self.turret.start_scan() # find targets with the lidar and fire
         }
 
     # --- connection ----------------------------------------------------------
@@ -415,7 +497,10 @@ async def main():
         comms.start()
     except Exception as e:      # still run the round without MQTT
         print("MQTT failed, running without it:", e)
-    turret.start_round()        # aim automatically on boot
+    if config.BOOT_MODE == 'lidar':     # chosen in config.py
+        turret.start_scan()
+    elif config.BOOT_MODE == 'positions':
+        turret.start_round()
 
     while True:
         await asyncio.sleep(1)
