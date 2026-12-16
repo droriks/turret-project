@@ -55,7 +55,7 @@ TURRET_TARGET_HEIGHT = 6.5
 
 # Extra arm lift, degrees, added to every aim.  Raise it if shots land high,
 # lower it if they land low.  1 deg moves the dot about 5 cm at 300 cm.
-ALT_TRIM = 4
+ALT_TRIM = 6
 
 # Error in how the base was set down: the direction the beam faces with the
 # arm up and az 0, in degrees from the ring center, + = counterclockwise.

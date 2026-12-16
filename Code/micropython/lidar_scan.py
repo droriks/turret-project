@@ -8,15 +8,19 @@
 
 import asyncio
 import math
+import time
 
 # --- tune these on the field --------------------------------------------------
-ROWS = (4, 9)           # beam elevations to sweep, deg (+ = up)
+ROWS = (0, 6, 12, 19)   # beam elevations to sweep, deg (+ = up)
 SWEEP = 75              # sweep this far each side of the ring center, deg
 STEP = 3                # deg between readings
 JUMP_MM = 250           # a change bigger than this is an edge
 FIRE_SECONDS = 2        # how long to fire at each target found
-RING_RADIUS = 150       # cm, used if positions.json is not loaded
-MARGIN_MM = 100         # ignore anything this close to the far field edge
+LOG = True              # print every reading
+MAX_MM = 4000           # ignore anything farther than this
+# Sensor region, 4 to 16.  16 sees farthest, with a 27 deg cone; smaller is a
+# narrower cone (4 = 15 deg) but much shorter range.
+ROI = 16
 # Lidar aim error relative to the laser, deg, added when firing.
 FIRE_AZ_TRIM = 0
 FIRE_ALT_TRIM = 0
@@ -31,11 +35,6 @@ def motor_angles(bearing, elev):
     az = math.asin(math.cos(e) * math.sin(b))
     alt = math.atan2(math.cos(e) * math.cos(b), math.sin(e))
     return math.degrees(az), math.degrees(alt)
-
-
-def max_range_mm(bearing, radius_cm):
-    """Distance to the far side of the field along this bearing."""
-    return 20 * radius_cm * math.cos(math.radians(bearing)) - MARGIN_MM
 
 
 def find_targets(row):
@@ -64,12 +63,12 @@ def open_lidar():
     i2c = I2C(0, scl=Pin(board441.SCL), sda=Pin(board441.SDA), freq=400000)
     lidar = VL53L1X(i2c)                        # long distance mode
     lidar.writeReg(0x0087, 0x00)                # stop while reconfiguring
-    lidar.writeReg16Bit(0x005E, 0x0060)         # 33 ms timing budget
-    lidar.writeReg16Bit(0x0061, 0x006E)
-    period = int((lidar.readReg16Bit(0x00DE) & 0x3FF) * 40 * 1.075)    # 40 ms
+    lidar.writeReg16Bit(0x005E, 0x01CC)         # 100 ms timing budget, for range
+    lidar.writeReg16Bit(0x0061, 0x01EA)
+    period = int((lidar.readReg16Bit(0x00DE) & 0x3FF) * 105 * 1.075)   # 105 ms
     lidar.writeReg16Bit(0x006C, period >> 16)
     lidar.writeReg16Bit(0x006E, period & 0xFFFF)
-    lidar.writeReg(0x0080, 0x33)                # 4x4 region: narrowest cone
+    lidar.writeReg(0x0080, (ROI - 1) * 0x11)    # region width and height
     lidar.writeReg(0x007F, 199)                 # centered
     lidar.writeReg(0x0086, 0x01)
     lidar.writeReg(0x0087, 0x40)                # start ranging
@@ -86,12 +85,12 @@ async def measure(lidar):
                 break
         else:
             raise RuntimeError('lidar timed out')
-    if lidar.readReg(0x0089) & 0x1F != 9:       # 9 = valid range
-        return NOTHING
-    return lidar.read()
+    lidar.status = lidar.readReg(0x0089) & 0x1F
+    lidar.mm = lidar.read() if lidar.status == 9 else None     # 9 = valid
+    return NOTHING if lidar.mm is None else lidar.mm
 
 
-async def scan(lidar, move, shoot, radius_cm=RING_RADIUS):
+async def scan(lidar, move, shoot):
     """Sweep every row, shooting each target as soon as its far edge is seen.
     move(bearing, elev) and shoot(bearing, elev, back) are coroutines; back is
     a bearing just behind the target, to approach it from.  Returns the number
@@ -103,10 +102,14 @@ async def scan(lidar, move, shoot, radius_cm=RING_RADIUS):
         row = []
         done = 0            # targets in this row already shot
         way = 1 if n % 2 == 0 else -1
+        t0 = time.time()
         for b in bearings[::way]:
             await move(b, elev)
             d = await measure(lidar)
-            if d > max_range_mm(b, radius_cm):
+            if LOG:
+                print('elev {} bearing {}: {} mm, status {}'.format(
+                    elev, b, lidar.read(), lidar.readReg(0x0089) & 0x1F))
+            if d > MAX_MM:
                 d = NOTHING
             row.append((b, d))
             found = find_targets(row)
@@ -115,4 +118,6 @@ async def scan(lidar, move, shoot, radius_cm=RING_RADIUS):
                 shots += 1
                 print('elev', elev, 'target at', found[-1])
                 await shoot(found[-1], elev, found[-1] - way * STEP)
+        print('elev', elev, 'done,', len(row), 'readings,', done, 'targets,',
+              time.time() - t0, 's')
     return shots

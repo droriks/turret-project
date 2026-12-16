@@ -29,6 +29,7 @@ LASER_ON = 1            # Q1 is an N-channel MOSFET: gate HIGH = laser on
 LASER_OFF = 0
 
 PUBLISH_MS = 2000       # time between publish events
+SCAN_PUBLISH_MS = 500   # faster during a scan, to watch the distance
 
 POSITIONS_URL = "https://mml.umd.edu/enme441/positions.json"
 FIRE_SECONDS = 5        # how long to fire at each target
@@ -282,6 +283,9 @@ class Turret:
     async def _point(self, bearing, elev):
         az, alt = lidar_scan.motor_angles(bearing, elev)
         await self._move_and_wait(AZ_SIGN * az, ALT_SIGN * (alt + config.ALT_TRIM))
+        mm = getattr(self.lidar, 'mm', None)        # from the previous stop
+        self.message = 'Scanning: ' + ('no reading' if mm is None
+                                       else '{} mm'.format(mm))
 
     async def _shoot(self, bearing, elev, back):
         """Fire at a target the scan just found."""
@@ -300,11 +304,8 @@ class Turret:
         try:
             if self.lidar is None:
                 self.lidar = lidar_scan.open_lidar()
-            radius = lidar_scan.RING_RADIUS
-            if self.positions:
-                radius = self.positions['turrets'][config.TEAM_NAME]['r']
             self.message = 'Scanning'
-            shots = await lidar_scan.scan(self.lidar, self._point, self._shoot, radius)
+            shots = await lidar_scan.scan(self.lidar, self._point, self._shoot)
             await self._move_and_wait(0, 0)
             self.message = 'Scan complete, {} targets'.format(shots)
         except Exception as e:
@@ -332,6 +333,9 @@ class Turret:
             'message' : message
 
         }
+        if self.lidar:
+            telem['distance_mm'] = getattr(self.lidar, 'mm', None)
+            telem['range_status'] = getattr(self.lidar, 'status', None)
         return telem
 
 class Comms:
@@ -454,7 +458,9 @@ class Comms:
         while True: # "forever"
             now = time.ticks_ms()
             # publish on schedule, or early if STATUS / a finished move asked
-            if self.send_now or time.ticks_diff(now, last) >= PUBLISH_MS:
+            period = (SCAN_PUBLISH_MS if self.turret.message.startswith('Scanning')
+                      else PUBLISH_MS)
+            if self.send_now or time.ticks_diff(now, last) >= period:
                 self.send_now = False
                 last = now
                 self.publish_telemetry()
